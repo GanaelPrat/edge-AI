@@ -1,10 +1,10 @@
 # Machine Learning Project
 
-> Replace the placeholders with information about your project.
+> read handwriting and write them down in a word or pdf
 
 ## Overview
 
-This project aims to [briefly describe the problem to solve] using machine learning techniques.
+This project aims to transfer handwriting into digital using machine learning techniques.
 
 **Goal:** [describe the model's objective]  
 **Data:** [provide the data source or a description of the dataset]  
