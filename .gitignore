@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Environnements virtuels
+.venv/
+venv/
+env/
+ENV/
+
+# Dépendances et outils de packaging
+pip-wheel-metadata/
+build/
+dist/
+*.egg-info/
+
+# Tests, couverture et vérification de types
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Données et artefacts ML (à versionner uniquement si nécessaire)
+data/raw/*
+data/processed/*
+models/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!models/.gitkeep
+
+# Secrets et configuration locale
+.env
+.env.*
+!.env.example
+
+# Éditeurs et systèmes d'exploitation
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
