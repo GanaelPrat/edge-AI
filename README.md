@@ -1,47 +1,47 @@
-# Projet de machine learning
+# Machine Learning Project
 
-> Remplacez les éléments entre crochets par les informations de votre projet.
+> Replace the placeholders with information about your project.
 
-## Présentation
+## Overview
 
-Ce projet vise à [décrire brièvement le problème à résoudre] à l'aide de techniques de machine learning.
+This project aims to [briefly describe the problem to solve] using machine learning techniques.
 
-**Objectif :** [indiquer l'objectif du modèle]  
-**Données :** [indiquer la source ou la description des données]  
-**Tâche :** [classification / régression / clustering / autre]
+**Goal:** [describe the model's objective]  
+**Data:** [provide the data source or a description of the dataset]  
+**Task:** [classification / regression / clustering / other]
 
-## Structure du projet
+## Project structure
 
 ```text
 .
 ├── data/
-│   ├── raw/             # Données originales (non versionnées)
-│   └── processed/       # Données préparées (non versionnées)
-├── models/              # Modèles entraînés (non versionnés)
-├── notebooks/           # Exploration et expérimentation
-├── src/                 # Code source du projet
+│   ├── raw/             # Original data (not tracked by Git)
+│   └── processed/       # Processed data (not tracked by Git)
+├── models/              # Trained models (not tracked by Git)
+├── notebooks/           # Exploration and experiments
+├── src/                 # Project source code
 ├── tests/               # Tests
 ├── .gitignore
 ├── README.md
-└── requirements.txt     # Dépendances Python
+└── requirements.txt     # Python dependencies
 ```
 
-## Prérequis
+## Requirements
 
-- Python 3.10 ou supérieur
+- Python 3.10 or later
 - `pip`
 
 ## Installation
 
-Clonez le dépôt, puis créez et activez un environnement virtuel :
+Clone the repository, then create and activate a virtual environment:
 
 ```bash
-git clone <url-du-depot>
-cd <nom-du-projet>
+git clone <repository-url>
+cd <project-name>
 python -m venv .venv
 ```
 
-Activation de l'environnement :
+Activate the environment:
 
 ```bash
 # Windows (PowerShell)
@@ -51,27 +51,27 @@ Activation de l'environnement :
 source .venv/bin/activate
 ```
 
-Installez les dépendances :
+Install the dependencies:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## Données
+## Data
 
-Placez les données originales dans `data/raw/` et les données préparées dans `data/processed/`. Ces répertoires sont ignorés par Git par défaut. Documentez la source des données et vérifiez les conditions d'utilisation avant de les utiliser. Ne versionnez pas de données sensibles ou soumises à des restrictions.
+Place the original data in `data/raw/` and the processed data in `data/processed/`. These directories are ignored by Git by default. Document the data source and check its terms of use before using it. Do not commit sensitive or restricted data.
 
-## Utilisation
+## Usage
 
-Complétez cette section avec les commandes de préparation des données, d'entraînement et d'inférence. Par exemple :
+Add the commands for data preparation, training, and inference here. For example:
 
 ```bash
 python -m src.train
 ```
 
-## Résultats
+## Results
 
-Décrivez ici les métriques retenues (par exemple : précision, rappel, F1, MAE) et les résultats obtenus sur un jeu de validation ou de test.
+Describe the metrics used (for example: precision, recall, F1, MAE) and the results achieved on a validation or test set.
 
 ## Tests
 
@@ -79,13 +79,13 @@ Décrivez ici les métriques retenues (par exemple : précision, rappel, F1, MAE
 python -m pytest
 ```
 
-## Reproductibilité
+## Reproducibility
 
-- Fixez les graines aléatoires lorsque les bibliothèques utilisées le permettent.
-- Documentez les versions de Python et des dépendances.
-- Séparez les données d'entraînement, de validation et de test.
-- N'évaluez pas le modèle sur les données ayant servi à son entraînement.
+- Set random seeds where supported by the libraries you use.
+- Document the Python and dependency versions.
+- Keep training, validation, and test data separate.
+- Do not evaluate the model on the data used to train it.
 
-## Licence
+## License
 
-[À compléter — par exemple, indiquer le nom de la licence choisie.]
+[To be completed — for example, specify the name of the chosen license.]
