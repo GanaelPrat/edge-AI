@@ -1,10 +1,10 @@
-# Projet de machine learning
+# Machine Learning Project
 
-> Remplacez les éléments entre crochets par les informations de votre projet.
+> Replace the placeholders with information about your project.
 
-## Présentation
+## Overview
 
-Ce projet vise à [décrire brièvement le problème à résoudre] à l'aide de techniques de machine learning.
+This project aims to [briefly describe the problem to solve] using machine learning techniques.
 
 **Goal:** [describe the model's objective]  
 **Data:** [provide the data source or a description of the dataset]  
