@@ -1,13 +1,15 @@
 # Machine Learning Project
 
-> Replace the placeholders with information about your project.
+> read handwriting
 
 ## Overview
 
-This project aims to [briefly describe the problem to solve] using machine learning techniques.
+This project aims to read handwriting using machine learning techniques.
 
-**Goal:** [describe the model's objective]  
-**Data:** [provide the data source or a description of the dataset]  
+**Goal:** read handrwriting and transfer it into a pdf file or word file
+**Data:** [(https://www.kaggle.com/datasets/fayed02/                        handwritten-isolated-english-character-dataset)]
+[https://www.kaggle.com/datasets/mdnurnabirana/english-handwritten-characters-and-digit]
+
 **Task:** [classification / regression / clustering / other]
 
 ## Project structure
