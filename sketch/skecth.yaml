@@ -1,0 +1,10 @@
+default_profile: default
+profiles:
+  default:
+    fqbn: arduino:zephyr:unoq
+    platforms:
+      - platform: arduino:zephyr
+    libraries:
+      - ArduinoGraphics (1.1.4)
+      - Arduino_RouterBridge (0.2.2)
+    
