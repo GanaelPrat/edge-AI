@@ -1,10 +1,16 @@
+import glob
+import sys
+
+for _sp in glob.glob("/app/.cache/.venv/lib/python*/site-packages"):
+    if _sp not in sys.path:
+        sys.path.insert(0, _sp)
 import os
 import threading
 from datetime import datetime
 
 import cv2
 from flask import Flask, jsonify, render_template_string, send_from_directory
-from rapidocr_onnxruntime import RapidOCR
+from rapidocr import RapidOCR
 from docx import Document
 from fpdf import FPDF
 from arduino.app_utils import App, Bridge

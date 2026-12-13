@@ -1,5 +1,3 @@
 name: Handwriting Scanner
 description: "Offline AI handwriting recognition to PDF and Word on Arduino UNO Q"
 icon: "📝"
-ports: [5001]
-bricks: []

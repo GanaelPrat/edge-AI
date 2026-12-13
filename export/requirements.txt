@@ -1,5 +1,6 @@
 opencv-python-headless
-rapidocr-onnxruntime
+rapidocr
+onnxruntime
 python-docx
 fpdf2
 flask
