@@ -1,16 +1,41 @@
 import glob
-import sys
-
-for _sp in glob.glob("/app/.cache/.venv/lib/python*/site-packages"):
-    if _sp not in sys.path:
-        sys.path.insert(0, _sp)
 import os
+import shutil
+import subprocess
+import sys
 import threading
 from datetime import datetime
 
+PKG_DIR = "/app/.cache/site-packages"
+os.makedirs(PKG_DIR, exist_ok=True)
+if PKG_DIR not in sys.path:
+    sys.path.append(PKG_DIR)
+
+
+def _clean_duplicate_cv2():
+    # Use the UNO Q container's pre-installed headless cv2 instead of PyPI opencv-python
+    for _p in glob.glob(os.path.join(PKG_DIR, "cv2*")) + glob.glob(os.path.join(PKG_DIR, "opencv_python*")):
+        if os.path.isdir(_p):
+            shutil.rmtree(_p, ignore_errors=True)
+        else:
+            os.remove(_p)
+
+
+_clean_duplicate_cv2()
+
+try:
+    import flask, rapidocr, onnxruntime, docx, fpdf
+except ImportError:
+    pkgs = ["flask", "rapidocr", "onnxruntime", "python-docx", "fpdf2"]
+    if shutil.which("uv"):
+        subprocess.check_call(["uv", "pip", "install", "--target", PKG_DIR, *pkgs])
+    else:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--target", PKG_DIR, *pkgs])
+    _clean_duplicate_cv2()
+
 import cv2
-from flask import Flask, jsonify, render_template_string, send_from_directory
 from rapidocr import RapidOCR
+from flask import Flask, jsonify, render_template_string, send_from_directory
 from docx import Document
 from fpdf import FPDF
 from arduino.app_utils import App, Bridge
