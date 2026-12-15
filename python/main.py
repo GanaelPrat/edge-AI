@@ -28,8 +28,9 @@ def open_usb_camera():
     for idx in range(6):
         cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
         if cap.isOpened():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 960)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 540)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             ok, frame = cap.read()
             if ok and frame is not None:
                 print(f"[Camera] Connected on /dev/video{idx}")
@@ -105,7 +106,7 @@ HTML_PAGE = """
   <script>
     setInterval(() => {
       document.getElementById('preview').src = '/snapshot?t=' + Date.now();
-    }, 800);
+    }, 200);
 
     async function runScan() {
       const btn = document.getElementById('scanBtn');
