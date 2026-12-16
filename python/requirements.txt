@@ -1,0 +1,8 @@
+opencv-python-headless
+rapidocr
+onnxruntime
+python-docx
+fpdf2
+flask
+paho-mqtt
+
