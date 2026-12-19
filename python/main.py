@@ -3,6 +3,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ def _ensure_dependencies():
         ("docx", "python-docx"),
         ("fpdf", "fpdf2"),
         ("paho.mqtt.client", "paho-mqtt"),
+        ("spellchecker", "pyspellchecker"),
     )
     missing = [pkg for mod, pkg in required if importlib.util.find_spec(mod) is None]
     if not missing:
@@ -62,11 +64,13 @@ def _ensure_dependencies():
 _ensure_dependencies()
 
 import cv2
+import numpy as np
 import paho.mqtt.client as mqtt
 from flask import Flask, jsonify, render_template_string, request, send_from_directory
 from rapidocr import RapidOCR
 from docx import Document
 from fpdf import FPDF
+from spellchecker import SpellChecker
 from arduino.app_utils import App, Bridge
 
 OUTPUT_DIR = "/home/arduino/Documents/scans"
@@ -74,7 +78,25 @@ MQTT_CONFIG_PATH = os.path.join(OUTPUT_DIR, "mqtt_config.json")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 app = Flask(__name__)
-ocr_engine = RapidOCR()
+try:
+    ocr_engine = RapidOCR(
+        params={
+            "Det.limit_side_len": 1600,
+            "Det.limit_type": "max",
+            "Det.box_thresh": 0.35,
+            "Det.unclip_ratio": 1.8,
+        }
+    )
+except Exception as exc:
+    print(f"[RapidOCR] Custom params fallback: {exc}")
+    ocr_engine = RapidOCR()
+spell_checkers = {}
+for _lang in ("fr", "en"):
+    try:
+        spell_checkers[_lang] = SpellChecker(language=_lang)
+    except Exception as exc:
+        print(f"[SpellChecker] Could not load '{_lang}' dictionary: {exc}")
+
 camera_lock = threading.Lock()
 scan_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -83,6 +105,7 @@ mqtt_lock = threading.Lock()
 mqtt_client = None
 mqtt_log = deque(maxlen=40)
 sharpness_history = deque(maxlen=24)
+last_processed_jpeg = None
 
 device_state = {
     "status": "BOOT",
@@ -181,12 +204,72 @@ def capture_fresh_frame():
     return ok, frame
 
 
-def compute_sharpness(frame) -> float:
-    """Estimate focus/sharpness on the center region using Laplacian variance."""
+def crop_center(frame, crop_ratio: float = 1.0):
+    """Return a centered ROI when crop_ratio is in [0.35, 1.0)."""
+    if not (0.35 <= crop_ratio < 1.0):
+        return frame, None
     h, w = frame.shape[:2]
-    roi = frame[h // 6 : 5 * h // 6, w // 6 : 5 * w // 6]
+    cw, ch = int(w * crop_ratio), int(h * crop_ratio)
+    x0, y0 = (w - cw) // 2, (h - ch) // 2
+    return frame[y0 : y0 + ch, x0 : x0 + cw], (x0, y0, x0 + cw, y0 + ch)
+
+
+def compute_sharpness(frame, crop_ratio: float = 1.0) -> float:
+    """Estimate focus/sharpness on the active region using Laplacian variance."""
+    roi, _ = crop_center(frame, crop_ratio)
+    if crop_ratio >= 1.0:
+        h, w = roi.shape[:2]
+        roi = roi[h // 6 : 5 * h // 6, w // 6 : 5 * w // 6]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def capture_sharpest_frame(attempts: int = 3, crop_ratio: float = 1.0):
+    """Capture a short burst and keep the sharpest frame to reduce hand-tremor blur."""
+    best_frame = None
+    best_score = -1.0
+    for _ in range(max(1, attempts)):
+        ok, frame = capture_fresh_frame()
+        if ok and frame is not None:
+            score = compute_sharpness(frame, crop_ratio=crop_ratio)
+            if score > best_score:
+                best_score = score
+                best_frame = frame
+    return (best_frame is not None), best_frame
+
+
+def preprocess_for_ocr(frame, crop_ratio: float = 1.0, mode: str = "doc"):
+    """Crop, normalize uneven lighting/shadows, and enhance pen strokes for RapidOCR."""
+    roi, _ = crop_center(frame, crop_ratio)
+    h, w = roi.shape[:2]
+
+    # Upscale cropped regions so small/distant handwriting glyphs have more pixels
+    if w < 1200:
+        scale = min(2.0, 1440.0 / max(1, w))
+        roi = cv2.resize(roi, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+
+    if mode == "standard":
+        blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.2)
+        sharpened = cv2.addWeighted(gray, 1.4, blurred, -0.4, 0)
+        return cv2.convertScaleAbs(sharpened, alpha=1.2, beta=5)
+
+    # Estimate slow illumination gradient and divide it out to whiten shadows
+    bg = cv2.GaussianBlur(gray, (0, 0), sigmaX=35)
+    norm = cv2.divide(gray, np.maximum(bg, 1), scale=255)
+
+    if mode == "bw":
+        denoised = cv2.GaussianBlur(norm, (3, 3), 0)
+        return cv2.adaptiveThreshold(
+            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 12
+        )
+
+    # Default "doc" mode: preserve smooth anti-aliased strokes on clean white paper
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    contrasted = clahe.apply(norm)
+    blurred = cv2.GaussianBlur(contrasted, (0, 0), sigmaX=1.0)
+    return cv2.addWeighted(contrasted, 1.35, blurred, -0.35, 0)
 
 
 def _record_mqtt_event(direction: str, topic: str, payload: str):
@@ -367,7 +450,149 @@ def save_to_pdf(text: str, filepath: str):
     pdf.output(filepath)
 
 
-HTML_PAGE = """
+_ELISION_PREFIXES = ("l", "d", "c", "j", "m", "n", "s", "t", "qu", "jusqu", "lorsqu", "puisqu")
+_TOKEN_RE = re.compile(r"^([^\wÀ-ÿ]*)(.*?)([^\wÀ-ÿ]*)$", re.UNICODE)
+
+
+def _apply_case(template: str, candidate: str) -> str:
+    """Preserve capitalization pattern from the original OCR token."""
+    if len(template) > 1 and template.isupper():
+        return candidate.upper()
+    if template[:1].isupper():
+        return candidate[:1].upper() + candidate[1:]
+    return candidate
+
+
+def _ocr_variants(word: str):
+    """Generate likely normalized spellings from common OCR character confusions."""
+    base = word.replace("0", "o").replace("5", "s").replace("3", "e").replace("8", "b").replace("@", "a")
+    variants = [base.replace("1", "l"), base.replace("1", "i")]
+    if "rn" in base:
+        variants.append(base.replace("1", "l").replace("rn", "m"))
+    if "vv" in base:
+        variants.append(base.replace("1", "l").replace("vv", "w"))
+    # Deduplicate while preserving order
+    seen = set()
+    out = []
+    for v in variants:
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+def _lookup_word_candidates(core: str, checkers):
+    """Return (best_word, changed, uncertain, suggestions) for a single word token."""
+    lower = core.lower()
+    if not checkers or len(lower) <= 1 or core.isdigit() or not any(ch.isalpha() for ch in core):
+        return core, False, False, [core]
+
+    # Check if exact lowercase word already exists in any active dictionary
+    if any(lower in sc for sc in checkers):
+        alts = []
+        for sc in checkers:
+            for c in sc.candidates(lower) or ():
+                if c != lower and c not in alts:
+                    alts.append(c)
+        alts.sort(key=lambda w: max(sc.word_frequency[w] for sc in checkers), reverse=True)
+        suggestions = [_apply_case(core, w) for w in [lower, *alts[:4]]]
+        return core, False, False, suggestions
+
+    # Try normalizing visual OCR errors (e.g. 0->o, 1->l/i, rn->m)
+    variants = _ocr_variants(lower)
+    direct_hits = [v for v in variants if any(v in sc for sc in checkers)]
+    if direct_hits:
+        direct_hits.sort(key=lambda w: max(sc.word_frequency[w] for sc in checkers), reverse=True)
+        best = _apply_case(core, direct_hits[0])
+        suggestions = [_apply_case(core, w) for w in direct_hits[:4]]
+        if core not in suggestions:
+            suggestions.append(core)
+        return best, best != core, False, suggestions[:5]
+
+    # Edit-distance candidates (Norvig / Levenshtein <= 2) on raw and normalized forms
+    pool = set()
+    for probe in [lower, variants[0]]:
+        for sc in checkers:
+            cands = sc.candidates(probe)
+            if cands:
+                pool.update(cands)
+        if pool:
+            break
+
+    ranked = [w for w in pool if any(w in sc for sc in checkers)]
+    ranked.sort(key=lambda w: max(sc.word_frequency[w] for sc in checkers), reverse=True)
+
+    if ranked:
+        best = _apply_case(core, ranked[0])
+        suggestions = [_apply_case(core, w) for w in ranked[:4]]
+        if core not in suggestions:
+            suggestions.append(core)
+        return best, best != core, True, suggestions[:5]
+
+    return core, False, True, [core]
+
+
+def correct_ocr_text(raw_text: str, lang: str = "auto"):
+    """Apply offline FR/EN keyboard-style word prediction and return tokens + corrected text."""
+    if lang in ("fr", "en") and lang in spell_checkers:
+        active = [spell_checkers[lang]]
+    else:
+        active = [spell_checkers[k] for k in ("fr", "en") if k in spell_checkers]
+
+    tokens = []
+    out_lines = []
+    corrections_count = 0
+
+    for line_idx, line in enumerate(raw_text.splitlines()):
+        if line_idx > 0:
+            tokens.append({"newline": True})
+
+        line_parts = []
+        for raw_piece in line.split():
+            m = _TOKEN_RE.match(raw_piece)
+            prefix, body, suffix = m.groups() if m else ("", raw_piece, "")
+            elision = ""
+            core = body
+
+            for sep in ("'", "’"):
+                if sep in body:
+                    head, tail = body.split(sep, 1)
+                    if head.lower() in _ELISION_PREFIXES and tail:
+                        elision = head + sep
+                        core = tail
+                        break
+
+            best, changed, uncertain, suggestions = _lookup_word_candidates(core, active)
+            if changed:
+                corrections_count += 1
+
+            tok_id = len(tokens)
+            tokens.append(
+                {
+                    "id": tok_id,
+                    "newline": False,
+                    "prefix": prefix,
+                    "elision": elision,
+                    "raw": core,
+                    "word": best,
+                    "suffix": suffix,
+                    "changed": changed,
+                    "uncertain": uncertain,
+                    "suggestions": suggestions,
+                }
+            )
+            line_parts.append(f"{prefix}{elision}{best}{suffix}")
+
+        out_lines.append(" ".join(line_parts))
+
+    return {
+        "corrected_text": "\n".join(out_lines),
+        "corrections_count": corrections_count,
+        "tokens": tokens,
+    }
+
+
+HTML_PAGE = r"""
 <!doctype html>
 <html>
 <head>
@@ -390,6 +615,20 @@ HTML_PAGE = """
     .sharp-ok { color: #4caf50; font-weight: bold; }
     .sharp-low { color: #ffb74d; font-weight: bold; }
     .hint { font-size: 13px; color: #aaa; margin-top: 6px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+    .controls button { margin-top: 0; }
+    select, input.inline-edit { background: #1a1a1a; color: #eee; border: 1px solid #3a3a3a; border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+    .suggest-bar { display: none; flex-wrap: wrap; gap: 8px; align-items: center; background: #192226; border: 1px solid #00979d; border-radius: 8px; padding: 10px; margin: 10px 0; }
+    .suggest-bar.open { display: flex; }
+    .chip { background: #263238; color: #e0f7fa; border: 1px solid #37474f; padding: 6px 12px; border-radius: 999px; font-size: 14px; cursor: pointer; margin-top: 0; }
+    .chip:hover { background: #00979d; color: #fff; }
+    .token-box { background: #1e1e1e; padding: 14px; border-radius: 8px; border: 1px solid #333; line-height: 1.8; min-height: 54px; }
+    .tok { cursor: pointer; padding: 2px 4px; border-radius: 4px; }
+    .tok:hover { background: #2d383c; }
+    .tok-fixed { border-bottom: 2px solid #4dd0e1; color: #b2ebf2; }
+    .tok-warn { border-bottom: 2px dashed #ffb74d; color: #ffe0b2; }
+    .tok-active { background: #00979d !important; color: #fff !important; }
+    .btn-sec { background: #2d2d2d; padding: 8px 14px; font-size: 14px; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -407,13 +646,44 @@ HTML_PAGE = """
     <span id="sharpInfo">Sharpness: ...</span>
   </div>
   <div class="hint">Fixed-focus webcams (e.g. Logitech Brio 100) are sharpest around 45–60 cm from the page.</div>
-  <div>
+  <div class="controls">
     <button id="scanBtn" onclick="runScan()">Capture &amp; Convert</button>
-    <span id="status" style="margin-left:12px;">Ready</span>
+    <select id="langSelect" title="Spell-check dictionary">
+      <option value="auto">Correction: FR + EN</option>
+      <option value="fr">Correction: Français</option>
+      <option value="en">Correction: English</option>
+    </select>
+    <select id="cropSelect" onchange="refreshPreview()" title="Zone de capture">
+      <option value="0.7" selected>Zone: Centre (70%)</option>
+      <option value="0.5">Zone: Zoom serré (50%)</option>
+      <option value="0.35">Zone: Macro numérique (35%)</option>
+      <option value="1.0">Zone: Image complète (100%)</option>
+    </select>
+    <select id="procSelect" title="Traitement d'image">
+      <option value="doc" selected>Image: Document (anti-ombre)</option>
+      <option value="bw">Image: N&amp;B fort contraste</option>
+      <option value="standard">Image: Standard</option>
+    </select>
+    <span id="status">Ready</span>
   </div>
-  <h3>Recognized Text</h3>
-  <pre id="output">Point the camera at clear handwriting on white paper, then click Capture &amp; Convert.</pre>
-  <div id="links"></div>
+  <h3>Recognized Text <span id="corrBadge" class="hint" style="font-weight:normal;"></span></h3>
+  <div id="suggestBar" class="suggest-bar">
+    <span class="hint" style="margin:0;">Suggestions:</span>
+    <div id="suggestChips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+    <input id="customWord" class="inline-edit" size="14" placeholder="Mot manuel..." />
+    <button class="chip" onclick="applyCustomWord()">OK</button>
+  </div>
+  <div id="output" class="token-box">Point the camera at clear handwriting on white paper, then click Capture &amp; Convert.</div>
+  <div id="editActions" style="display:none;margin-top:8px;">
+    <button class="btn-sec" id="saveEditsBtn" onclick="exportEditedText()">Update PDF &amp; Word with edits</button>
+    <span id="editStatus" class="hint" style="margin-left:8px;"></span>
+  </div>
+  <details id="rawWrap" style="display:none;margin-top:10px;">
+    <summary class="hint" style="cursor:pointer;">Voir image prétraitée &amp; texte OCR brut</summary>
+    <img id="procPreview" alt="Preprocessed OCR input" style="margin-top:8px;" />
+    <pre id="rawOutput"></pre>
+  </details>
+  <div id="links" style="margin-top:12px;"></div>
 
   <script>
     let previewUrl = null;
@@ -423,7 +693,8 @@ HTML_PAGE = """
       if (refreshing) return;
       refreshing = true;
       try {
-        const res = await fetch('/snapshot?t=' + Date.now());
+        const crop = document.getElementById('cropSelect').value;
+        const res = await fetch(`/snapshot?crop=${encodeURIComponent(crop)}&t=${Date.now()}`);
         if (!res.ok) return;
         const resHeader = res.headers.get('X-Resolution');
         const sharpHeader = parseFloat(res.headers.get('X-Sharpness') || '0');
@@ -461,18 +732,133 @@ HTML_PAGE = """
     refreshMqttBadge();
     setInterval(refreshMqttBadge, 3000);
 
+    let scanTokens = [];
+    let selectedTokenId = null;
+
+    function escapeHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function buildTextFromTokens() {
+      let lines = [[]];
+      for (const tok of scanTokens) {
+        if (tok.newline) {
+          lines.push([]);
+        } else {
+          lines[lines.length - 1].push((tok.prefix || '') + (tok.elision || '') + tok.word + (tok.suffix || ''));
+        }
+      }
+      return lines.map(parts => parts.join(' ')).join('\n');
+    }
+
+    function renderTokens() {
+      const box = document.getElementById('output');
+      if (!scanTokens.length) return;
+      let html = '';
+      for (const tok of scanTokens) {
+        if (tok.newline) {
+          html += '<br>';
+          continue;
+        }
+        const cls = ['tok'];
+        if (tok.changed) cls.push('tok-fixed');
+        else if (tok.uncertain) cls.push('tok-warn');
+        if (tok.id === selectedTokenId) cls.push('tok-active');
+        html += escapeHtml(tok.prefix || '') + escapeHtml(tok.elision || '') +
+          `<span class="${cls.join(' ')}" onclick="selectToken(${tok.id})">${escapeHtml(tok.word)}</span>` +
+          escapeHtml(tok.suffix || '') + ' ';
+      }
+      box.innerHTML = html;
+    }
+
+    function selectToken(tokId) {
+      selectedTokenId = tokId;
+      renderTokens();
+      const tok = scanTokens.find(t => t.id === tokId);
+      if (!tok) return;
+      const bar = document.getElementById('suggestBar');
+      const chips = document.getElementById('suggestChips');
+      bar.classList.add('open');
+      document.getElementById('customWord').value = tok.word;
+      const list = Array.from(new Set([...(tok.suggestions || []), tok.raw, tok.word]));
+      chips.innerHTML = list.map(w =>
+        `<button class="chip" data-word="${escapeHtml(w)}" onclick="pickSuggestion(this.dataset.word)">${escapeHtml(w)}</button>`
+      ).join('');
+    }
+
+    function pickSuggestion(word) {
+      const tok = scanTokens.find(t => t.id === selectedTokenId);
+      if (!tok) return;
+      tok.word = word;
+      tok.changed = (word !== tok.raw);
+      renderTokens();
+      selectToken(selectedTokenId);
+      document.getElementById('editActions').style.display = 'block';
+      document.getElementById('editStatus').textContent = 'Modified (click button to update PDF/Word)';
+    }
+
+    function applyCustomWord() {
+      const val = document.getElementById('customWord').value.trim();
+      if (val) pickSuggestion(val);
+    }
+
+    async function exportEditedText() {
+      const btn = document.getElementById('saveEditsBtn');
+      const st = document.getElementById('editStatus');
+      btn.disabled = true;
+      st.textContent = 'Exporting...';
+      try {
+        const res = await fetch('/api/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: buildTextFromTokens() }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Export failed');
+        document.getElementById('links').innerHTML =
+          `<a class="dl" href="/files/${data.pdf}" download>Download PDF</a>` +
+          `<a class="dl" href="/files/${data.docx}" download>Download Word (.docx)</a>`;
+        st.textContent = 'PDF & Word updated!';
+      } catch (e) {
+        st.textContent = 'Error: ' + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     async function runScan() {
       const btn = document.getElementById('scanBtn');
       const status = document.getElementById('status');
+      const lang = document.getElementById('langSelect').value;
+      const crop = parseFloat(document.getElementById('cropSelect').value) || 1.0;
+      const mode = document.getElementById('procSelect').value;
       btn.disabled = true;
       status.textContent = 'Running AI OCR...';
       try {
-        const res = await fetch('/scan', { method: 'POST' });
+        const res = await fetch('/scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lang, crop, mode }),
+        });
         const raw = await res.text();
         let data = {};
         try { data = JSON.parse(raw); } catch (_) {}
         if (!res.ok) throw new Error(data.error || raw || 'Scan failed');
-        document.getElementById('output').textContent = data.text || '(No text detected)';
+
+        scanTokens = data.tokens || [];
+        selectedTokenId = null;
+        document.getElementById('suggestBar').classList.remove('open');
+        document.getElementById('editActions').style.display = 'none';
+        if (scanTokens.length) {
+          renderTokens();
+        } else {
+          document.getElementById('output').textContent = data.text || '(No text detected)';
+        }
+        document.getElementById('corrBadge').textContent =
+          data.corrections_count ? `(${data.corrections_count} auto-corrected — click any word for suggestions)` : '(Click any word for suggestions)';
+        document.getElementById('rawOutput').textContent = data.raw_text || '';
+        document.getElementById('procPreview').src = '/last_processed?t=' + Date.now();
+        document.getElementById('rawWrap').style.display = data.raw_text ? 'block' : 'none';
         document.getElementById('links').innerHTML =
           `<a class="dl" href="/files/${data.pdf}" download>Download PDF</a>` +
           `<a class="dl" href="/files/${data.docx}" download>Download Word (.docx)</a>`;
@@ -489,7 +875,7 @@ HTML_PAGE = """
 """
 
 
-DASHBOARD_PAGE = """
+DASHBOARD_PAGE = r"""
 <!doctype html>
 <html>
 <head>
@@ -661,7 +1047,7 @@ DASHBOARD_PAGE = """
     }
 
     function escapeHtml(s) {
-      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
     async function saveMqttConfig() {
@@ -758,20 +1144,30 @@ def api_mqtt_cmd():
 
 @app.route("/snapshot")
 def snapshot():
+    try:
+        crop_ratio = float(request.args.get("crop", "1.0"))
+    except ValueError:
+        crop_ratio = 1.0
+
     ok, frame = capture_fresh_frame()
     if not ok or frame is None:
         return ("Camera read failed", 500)
 
     h, w = frame.shape[:2]
-    sharpness = compute_sharpness(frame)
+    sharpness = compute_sharpness(frame, crop_ratio=crop_ratio)
     with state_lock:
         device_state["resolution"] = f"{w}x{h}"
         device_state["sharpness"] = sharpness
 
-    # Downscale preview only so browser refresh stays fast while /scan uses full 1080p
-    preview = frame
+    # Draw crop guide on a copy for preview only (never on the OCR input)
+    preview = frame.copy()
+    _, box = crop_center(preview, crop_ratio)
+    if box is not None:
+        x0, y0, x1, y1 = box
+        cv2.rectangle(preview, (x0, y0), (x1, y1), (225, 208, 77), 3)
+
     if w > 960:
-        preview = cv2.resize(frame, (960, int(h * 960 / w)), interpolation=cv2.INTER_AREA)
+        preview = cv2.resize(preview, (960, int(h * 960 / w)), interpolation=cv2.INTER_AREA)
 
     _, jpeg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 85])
     headers = {
@@ -781,6 +1177,15 @@ def snapshot():
         "Cache-Control": "no-store",
     }
     return jpeg.tobytes(), 200, headers
+
+
+@app.route("/last_processed")
+def last_processed():
+    with state_lock:
+        data = last_processed_jpeg
+    if not data:
+        return ("No processed image yet", 404)
+    return data, 200, {"Content-Type": "image/jpeg", "Cache-Control": "no-store"}
 
 
 def extract_ocr_lines(ocr_output):
@@ -799,12 +1204,13 @@ def extract_ocr_lines(ocr_output):
     return [txt for _, txt in paired if txt]
 
 
-def perform_scan(trigger: str = "web"):
-    """Capture a 1080p frame, run OCR, export PDF/Word, and publish MQTT telemetry."""
+def perform_scan(trigger: str = "web", lang: str = "auto", crop: float = 0.7, mode: str = "doc"):
+    """Capture sharpest 1080p frame, preprocess page, run OCR + spell-check, export, and publish MQTT."""
+    global last_processed_jpeg
     with scan_lock:
         t0 = time.monotonic()
         notify_mcu("OCR")
-        ok, frame = capture_fresh_frame()
+        ok, frame = capture_sharpest_frame(attempts=3, crop_ratio=crop)
 
         if not ok or frame is None:
             with state_lock:
@@ -817,11 +1223,10 @@ def perform_scan(trigger: str = "web"):
             return {"error": "Failed to capture frame from camera"}, 500
 
         try:
-            # Grayscale + subtle unsharp mask + contrast boost for sharper pen strokes
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            blurred = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.2)
-            sharpened = cv2.addWeighted(gray, 1.4, blurred, -0.4, 0)
-            enhanced = cv2.convertScaleAbs(sharpened, alpha=1.2, beta=5)
+            enhanced = preprocess_for_ocr(frame, crop_ratio=crop, mode=mode)
+            _, proc_jpg = cv2.imencode(".jpg", enhanced, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            with state_lock:
+                last_processed_jpeg = proc_jpg.tobytes()
 
             lines = extract_ocr_lines(ocr_engine(enhanced))
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -837,7 +1242,10 @@ def perform_scan(trigger: str = "web"):
                 publish_telemetry()
                 return {"error": "No handwriting detected. Improve lighting or focus."}, 422
 
-            extracted_text = "\n".join(lines)
+            raw_text = "\n".join(lines)
+            corrected = correct_ocr_text(raw_text, lang=lang)
+            extracted_text = corrected["corrected_text"]
+
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             pdf_name = f"handwriting_{stamp}.pdf"
             docx_name = f"handwriting_{stamp}.docx"
@@ -859,6 +1267,8 @@ def perform_scan(trigger: str = "web"):
             notify_mcu("OK!")
             result_payload = {
                 "text": extracted_text,
+                "raw_text": raw_text,
+                "corrections_count": corrected["corrections_count"],
                 "pdf": pdf_name,
                 "docx": docx_name,
                 "ocr_ms": elapsed_ms,
@@ -867,7 +1277,14 @@ def perform_scan(trigger: str = "web"):
             }
             mqtt_publish("result", result_payload)
             publish_telemetry()
-            return {"text": extracted_text, "pdf": pdf_name, "docx": docx_name}, 200
+            return {
+                "text": extracted_text,
+                "raw_text": raw_text,
+                "corrections_count": corrected["corrections_count"],
+                "tokens": corrected["tokens"],
+                "pdf": pdf_name,
+                "docx": docx_name,
+            }, 200
         except Exception as exc:
             with state_lock:
                 device_state["scans_total"] += 1
@@ -881,8 +1298,35 @@ def perform_scan(trigger: str = "web"):
 
 @app.route("/scan", methods=["POST"])
 def scan():
-    body, code = perform_scan(trigger="web")
+    body_in = request.get_json(silent=True) or {}
+    lang = str(body_in.get("lang") or "auto").lower()
+    try:
+        crop = float(body_in.get("crop") or 0.7)
+    except (TypeError, ValueError):
+        crop = 0.7
+    mode = str(body_in.get("mode") or "doc").lower()
+    body, code = perform_scan(trigger="web", lang=lang, crop=crop, mode=mode)
     return jsonify(body), code
+
+
+@app.route("/api/export", methods=["POST"])
+def api_export():
+    body_in = request.get_json(silent=True) or {}
+    text = str(body_in.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "No text to export"}), 400
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    pdf_name = f"handwriting_{stamp}.pdf"
+    docx_name = f"handwriting_{stamp}.docx"
+    save_to_pdf(text, os.path.join(OUTPUT_DIR, pdf_name))
+    save_to_word(text, os.path.join(OUTPUT_DIR, docx_name))
+
+    with state_lock:
+        device_state["last_text"] = text
+        device_state["last_pdf"] = pdf_name
+        device_state["last_docx"] = docx_name
+    return jsonify({"text": text, "pdf": pdf_name, "docx": docx_name})
 
 
 @app.route("/files/<path:filename>")
