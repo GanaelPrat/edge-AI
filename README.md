@@ -4,13 +4,12 @@
 
 ## Overview
 
-This project aims to read handwriting using machine learning techniques.
+This project aims to read handwriting using machine learning technics.
 
 **Goal:** read handrwriting and transfer it into a pdf file or word file
-**Data:** [(https://www.kaggle.com/datasets/fayed02/                        handwritten-isolated-english-character-dataset)]
-[https://www.kaggle.com/datasets/mdnurnabirana/english-handwritten-characters-and-digit]
+**Data:** ONNX Runtime: RapidOCR's pretrained models and onnxruntime executes them efficiently right on the board's CPU.
 
-**Task:** [classification / regression / clustering / other]
+**Task:** [capture / detect / recognise / polish / export]
 
 ## Project structure
 
